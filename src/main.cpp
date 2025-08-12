@@ -4,9 +4,24 @@
 #include <BLEClient.h>
 #include <BLEScan.h>
 #include <TFT_eSPI.h>  // Include TFT library
+#include <WiFi.h>
+#include <ESPAsyncWebServer.h>
+#include <ArduinoJson.h>
+#include <SD.h>
+#include <SPI.h>
 
 // Create TFT instance
 TFT_eSPI tft = TFT_eSPI();
+
+// Web server instance
+AsyncWebServer server(80);
+
+// WiFi credentials - modify these for your network
+const char* ssid = "Your_WiFi_Name";
+const char* password = "Your_WiFi_Password";
+
+// SD card CS pin (adjust based on your wiring)
+#define SD_CS_PIN 5
 
 // Define colors
 #define TFT_BACKGROUND TFT_BLACK
@@ -24,12 +39,18 @@ TFT_eSPI tft = TFT_eSPI();
 void updateSimulatedValues();
 void displayFormattedData();
 void displayTFTData();
-void displayFullModeData(float lastRpm, float lastSpeed, float lastMaf, float lastMpg);
+void displayFullModeData(float lastRpm, float lastSpeed, float lastMaf, float lastMpg, float lastBatteryVoltage, int lastGear);
 void displayMpgModeData(float lastMpg, float lastSpeed);
 void displaySpeedModeData(float lastSpeed, float lastRpm);
 void runSimulationPattern();
 void updateSimulatedValuesBasedOnPhase();
 float calculateMPG(float mafGramsPerSecond, float speedKmh);
+int estimateGear(float rpm, float speedKmh);
+void requestBatteryVoltage();
+void initializeSDCard();
+void logDataToSD();
+void setupWebServer();
+void initializeWiFi();
 
 // Display initialization flag
 static bool firstDisplay = true;   // Flag to indicate first display refresh
@@ -75,8 +96,15 @@ static unsigned long supportedPIDs = 0; // Bitmap of supported PIDs 01-20
 static float currentMAF = 0;    // Mass Air Flow in g/s
 static float currentSpeed = 0;  // Vehicle Speed in km/h
 static float currentRPM = 0;    // Engine RPM
+static float currentBatteryVoltage = 0; // Battery voltage in volts
+static int currentGear = 0;     // Estimated gear (0 = neutral/unknown, 1-5 = gears)
 static unsigned long lastMPGCalc = 0;
 static float currentMPG = 0;    // Miles Per Gallon
+
+// Data logging variables
+static bool sdCardReady = false;
+static unsigned long lastDataLog = 0;
+static int tripId = 0;
 
 static bool DEBUG = true;  // Set to false to reduce debug output
 static int consecutiveStoppedResponses = 0;
@@ -188,6 +216,31 @@ static void notifyCallback(
                     }
                     
                     pidsRequested = true;
+                }
+            }
+        }
+        
+        // Check for battery voltage response (ATRV command)
+        if (completeResp.indexOf("V") >= 0 && completeResp.indexOf(".") >= 0) {
+            // Look for voltage pattern like "12.4V"
+            int vPos = completeResp.indexOf("V");
+            if (vPos > 2) {
+                // Extract voltage value before the "V"
+                String voltageStr = "";
+                for (int i = vPos - 1; i >= 0; i--) {
+                    char c = completeResp.charAt(i);
+                    if (c == ' ' || c == '\r' || c == '\n') break;
+                    voltageStr = c + voltageStr;
+                }
+                
+                float voltage = voltageStr.toFloat();
+                if (voltage > 8.0 && voltage < 18.0) { // Reasonable voltage range
+                    currentBatteryVoltage = voltage;
+                    if (DEBUG) {
+                        Serial.print("Battery Voltage: ");
+                        Serial.print(voltage, 1);
+                        Serial.println("V");
+                    }
                 }
             }
         }
@@ -439,6 +492,268 @@ float calculateMPG(float mafGramsPerSecond, float speedKmh) {
     return mpg;
 }
 
+// Estimate gear based on RPM and speed for manual transmission
+// These ratios are approximate for a typical manual transmission
+int estimateGear(float rpm, float speedKmh) {
+    // Skip calculation if we don't have valid data
+    if (rpm <= 500 || speedKmh < 1) {
+        return 0; // Neutral or stopped
+    }
+    
+    // Convert speed to mph for calculations
+    float speedMph = KPH_TO_MPH(speedKmh);
+    
+    // Calculate RPM per MPH ratio
+    float rpmPerMph = rpm / speedMph;
+    
+    // Typical gear ratios for manual transmission (RPM per MPH)
+    // These values may need adjustment based on your specific vehicle
+    // 1998 Toyota Tacoma 5-speed manual approximate ratios:
+    if (rpmPerMph > 180) return 1;      // 1st gear: ~200+ RPM/MPH
+    else if (rpmPerMph > 120) return 2; // 2nd gear: ~140 RPM/MPH  
+    else if (rpmPerMph > 85) return 3;  // 3rd gear: ~100 RPM/MPH
+    else if (rpmPerMph > 65) return 4;  // 4th gear: ~75 RPM/MPH
+    else if (rpmPerMph > 45) return 5;  // 5th gear: ~55 RPM/MPH
+    else return 0; // Probably coasting or error
+}
+
+// Request battery voltage from ELM327
+void requestBatteryVoltage() {
+    if (!connected || !pTxChar) return;
+    
+    // ATRV command gets the battery voltage
+    sendCommand("ATRV\r", 500);
+}
+
+// Initialize SD card for data logging
+void initializeSDCard() {
+    Serial.println("Initializing SD card...");
+    
+    if (!SD.begin(SD_CS_PIN)) {
+        Serial.println("SD card initialization failed!");
+        sdCardReady = false;
+        return;
+    }
+    
+    Serial.println("SD card initialized successfully");
+    sdCardReady = true;
+    
+    // Create data directory if it doesn't exist
+    if (!SD.exists("/data")) {
+        SD.mkdir("/data");
+    }
+    
+    // Create or read trip ID
+    File tripFile = SD.open("/data/tripid.txt", FILE_READ);
+    if (tripFile) {
+        tripId = tripFile.parseInt();
+        tripFile.close();
+    } else {
+        tripId = 1;
+    }
+    
+    // Increment trip ID for this session
+    tripId++;
+    tripFile = SD.open("/data/tripid.txt", FILE_WRITE);
+    if (tripFile) {
+        tripFile.println(tripId);
+        tripFile.close();
+    }
+    
+    Serial.printf("Trip ID: %d\n", tripId);
+}
+
+// Log data to SD card
+void logDataToSD() {
+    if (!sdCardReady || millis() - lastDataLog < 1000) return; // Log every second
+    
+    char filename[50];
+    sprintf(filename, "/data/trip_%d.csv", tripId);
+    
+    File dataFile = SD.open(filename, FILE_APPEND);
+    if (dataFile) {
+        // Create header if file is new
+        if (dataFile.size() == 0) {
+            dataFile.println("timestamp,speed_mph,rpm,maf_gs,mpg,battery_v,gear,temp_c");
+        }
+        
+        // Log current data
+        unsigned long timestamp = millis() / 1000; // Convert to seconds
+        dataFile.printf("%lu,%.1f,%d,%.2f,%.1f,%.1f,%d,0\n",
+            timestamp,
+            KPH_TO_MPH(currentSpeed),
+            (int)currentRPM,
+            currentMAF,
+            currentMPG,
+            currentBatteryVoltage,
+            currentGear
+        );
+        
+        dataFile.close();
+        lastDataLog = millis();
+        
+        if (DEBUG) {
+            Serial.printf("Data logged to %s\n", filename);
+        }
+    } else {
+        Serial.println("Error opening data file for writing");
+    }
+}
+
+// Initialize WiFi connection
+void initializeWiFi() {
+    Serial.println("Connecting to WiFi...");
+    WiFi.begin(ssid, password);
+    
+    int attempts = 0;
+    while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+        delay(500);
+        Serial.print(".");
+        attempts++;
+    }
+    
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.println("");
+        Serial.println("WiFi connected!");
+        Serial.print("IP address: ");
+        Serial.println(WiFi.localIP());
+        
+        // Display IP on TFT briefly
+        tft.fillScreen(TFT_BACKGROUND);
+        tft.setTextColor(TFT_TEXT);
+        tft.setTextSize(1);
+        tft.setCursor(10, 10);
+        tft.println("WiFi Connected!");
+        tft.setCursor(10, 30);
+        tft.print("IP: ");
+        tft.println(WiFi.localIP());
+        tft.setCursor(10, 50);
+        tft.println("Dashboard: http://");
+        tft.setCursor(10, 70);
+        tft.print(WiFi.localIP());
+        delay(3000);
+        
+        // Reset display flag to refresh main screen
+        firstDisplay = true;
+    } else {
+        Serial.println("WiFi connection failed");
+    }
+}
+
+// Setup web server endpoints
+void setupWebServer() {
+    // Serve main dashboard page
+    server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
+        String html = R"(
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Tyler's Tacoma Dashboard</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+        body { font-family: Arial; margin: 0; padding: 20px; background: #1a1a1a; color: #fff; }
+        .container { max-width: 1200px; margin: 0 auto; }
+        .header { text-align: center; margin-bottom: 30px; }
+        .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 20px; margin-bottom: 30px; }
+        .stat-card { background: #2a2a2a; padding: 20px; border-radius: 10px; text-align: center; }
+        .stat-value { font-size: 2em; font-weight: bold; margin-bottom: 5px; }
+        .stat-label { font-size: 0.9em; opacity: 0.8; }
+        .speed { color: #FFD700; }
+        .rpm { color: #00FF00; }
+        .mpg { color: #FF8C00; }
+        .maf { color: #FF00FF; }
+        .battery { color: #00FFFF; }
+        .gear { color: #FFFF00; }
+        .refresh-btn { background: #007acc; color: white; border: none; padding: 10px 20px; border-radius: 5px; cursor: pointer; }
+        .refresh-btn:hover { background: #005a99; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>🚗 Tyler's Tacoma Dashboard</h1>
+            <button class="refresh-btn" onclick="updateData()">🔄 Refresh Data</button>
+        </div>
+        
+        <div class="stats-grid">
+            <div class="stat-card">
+                <div class="stat-value speed" id="speed">--</div>
+                <div class="stat-label">Speed (mph)</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value rpm" id="rpm">--</div>
+                <div class="stat-label">RPM</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value mpg" id="mpg">--</div>
+                <div class="stat-label">MPG</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value maf" id="maf">--</div>
+                <div class="stat-label">MAF (g/s)</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value battery" id="battery">--</div>
+                <div class="stat-label">Battery (V)</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value gear" id="gear">--</div>
+                <div class="stat-label">Gear</div>
+            </div>
+        </div>
+        
+        <div style="text-align: center; margin-top: 20px;">
+            <p>Last updated: <span id="lastUpdate">--</span></p>
+        </div>
+    </div>
+
+    <script>
+        function updateData() {
+            fetch('/api/data')
+                .then(response => response.json())
+                .then(data => {
+                    document.getElementById('speed').textContent = data.speed.toFixed(1);
+                    document.getElementById('rpm').textContent = Math.round(data.rpm);
+                    document.getElementById('mpg').textContent = data.mpg.toFixed(1);
+                    document.getElementById('maf').textContent = data.maf.toFixed(2);
+                    document.getElementById('battery').textContent = data.battery.toFixed(1);
+                    document.getElementById('gear').textContent = data.gear == 0 ? 'N/A' : data.gear;
+                    document.getElementById('lastUpdate').textContent = new Date().toLocaleTimeString();
+                })
+                .catch(error => console.error('Error:', error));
+        }
+        
+        // Update data every 2 seconds
+        setInterval(updateData, 2000);
+        updateData(); // Initial load
+    </script>
+</body>
+</html>
+        )";
+        request->send(200, "text/html", html);
+    });
+    
+    // API endpoint for current data
+    server.on("/api/data", HTTP_GET, [](AsyncWebServerRequest *request){
+        JsonDocument doc;
+        doc["speed"] = KPH_TO_MPH(currentSpeed);
+        doc["rpm"] = currentRPM;
+        doc["mpg"] = currentMPG;
+        doc["maf"] = currentMAF;
+        doc["battery"] = currentBatteryVoltage;
+        doc["gear"] = currentGear;
+        doc["timestamp"] = millis();
+        
+        String response;
+        serializeJson(doc, response);
+        request->send(200, "application/json", response);
+    });
+    
+    // Start server
+    server.begin();
+    Serial.println("Web server started");
+}
+
 // Add this new function to display formatted data
 void displayFormattedData() {
     static unsigned long lastDisplay = 0;
@@ -476,6 +791,8 @@ void displayTFTData() {
     static float lastSpeed = -1;
     static float lastMaf = -1;
     static float lastMpg = -1;
+    static float lastBatteryVoltage = -1;
+    static int lastGear = -1;
     static bool lastSimMode = false;
     static int lastDisplayMode = -1;
     
@@ -502,6 +819,8 @@ void displayTFTData() {
         lastSpeed = -1;
         lastMaf = -1;
         lastMpg = -1;
+        lastBatteryVoltage = -1;
+        lastGear = -1;
         
         // If in simulation mode, add simulation indicator
         if (simulationMode) {
@@ -545,7 +864,7 @@ void displayTFTData() {
     // Display data based on current display mode
     switch (displayMode) {
         case MODE_FULL: // Show all data
-            displayFullModeData(lastRpm, lastSpeed, lastMaf, lastMpg);
+            displayFullModeData(lastRpm, lastSpeed, lastMaf, lastMpg, lastBatteryVoltage, lastGear);
             break;
             
         case MODE_MPG: // MPG focus mode
@@ -562,14 +881,17 @@ void displayTFTData() {
     lastSpeed = currentSpeed;
     lastMaf = currentMAF;
     lastMpg = currentMPG;
+    lastBatteryVoltage = currentBatteryVoltage;
+    lastGear = currentGear;
     
     lastTftUpdate = millis();
 }
 
 // Full data display mode
-void displayFullModeData(float lastRpm, float lastSpeed, float lastMaf, float lastMpg) {
+void displayFullModeData(float lastRpm, float lastSpeed, float lastMaf, float lastMpg, float lastBatteryVoltage, int lastGear) {
     // Only update if data has changed
-    if (lastRpm != currentRPM || lastSpeed != currentSpeed || lastMaf != currentMAF || lastMpg != currentMPG) {
+    if (lastRpm != currentRPM || lastSpeed != currentSpeed || lastMaf != currentMAF || 
+        lastMpg != currentMPG || lastBatteryVoltage != currentBatteryVoltage || lastGear != currentGear) {
         // Update RPM display
         tft.setTextColor(TFT_TEXT);
         tft.setTextSize(1);
@@ -621,18 +943,60 @@ void displayFullModeData(float lastRpm, float lastSpeed, float lastMaf, float la
         // Update MPG display
         tft.setTextColor(TFT_TEXT);
         tft.setTextSize(1);
-        tft.setCursor(20, 200);
+        tft.setCursor(20, 170);
         tft.print("Fuel Economy:");
         
         // Clear previous value area
-        tft.fillRect(20, 215, 200, 25, TFT_BACKGROUND);
+        tft.fillRect(20, 185, 200, 25, TFT_BACKGROUND);
         
         // Display new value
         tft.setTextColor(TFT_MPG);
         tft.setTextSize(2);
-        tft.setCursor(20, 215);
+        tft.setCursor(20, 185);
         tft.print(currentMPG, 1);
         tft.print(" MPG");
+        
+        // Update Battery Voltage display
+        tft.setTextColor(TFT_TEXT);
+        tft.setTextSize(1);
+        tft.setCursor(20, 215);
+        tft.print("Battery:");
+        
+        // Clear previous value area
+        tft.fillRect(20, 230, 100, 20, TFT_BACKGROUND);
+        
+        // Display new value with color coding
+        if (currentBatteryVoltage > 12.6) {
+            tft.setTextColor(TFT_GREEN); // Good voltage
+        } else if (currentBatteryVoltage > 12.0) {
+            tft.setTextColor(TFT_YELLOW); // Warning voltage
+        } else {
+            tft.setTextColor(TFT_RED); // Low voltage
+        }
+        tft.setTextSize(1);
+        tft.setCursor(20, 230);
+        tft.print(currentBatteryVoltage, 1);
+        tft.print("V");
+        
+        // Update Gear display
+        tft.setTextColor(TFT_TEXT);
+        tft.setTextSize(1);
+        tft.setCursor(130, 215);
+        tft.print("Gear:");
+        
+        // Clear previous value area
+        tft.fillRect(130, 230, 80, 20, TFT_BACKGROUND);
+        
+        // Display gear with color coding
+        tft.setTextColor(TFT_CYAN);
+        tft.setTextSize(1);
+        tft.setCursor(130, 230);
+        if (currentGear == 0) {
+            tft.print("N/A");
+        } else {
+            tft.print(currentGear);
+            tft.print("th");
+        }
     }
 }
 
@@ -1205,6 +1569,17 @@ void setup() {
   // Read initial potentiometer value to set correct display mode from start
   lastPotReading = analogRead(POT_PIN);
   displayMode = map(lastPotReading, 0, 4095, 0, NUM_DISPLAY_MODES);
+  
+  // Initialize SD card for data logging
+  initializeSDCard();
+  
+  // Initialize WiFi and web server (modify credentials above)
+  if (strlen(ssid) > 5) { // Only if WiFi credentials are set
+    initializeWiFi();
+    if (WiFi.status() == WL_CONNECTED) {
+      setupWebServer();
+    }
+  }
 }
 
 void loop() {
@@ -1329,11 +1704,18 @@ void loop() {
         // In simulation mode, update the display regardless of connection status
         static unsigned long lastSimDisplayUpdate = 0;
         if (millis() - lastSimDisplayUpdate >= 500) {
-            // Calculate MPG
+            // Calculate MPG and estimate gear
             currentMPG = calculateMPG(currentMAF, currentSpeed);
+            currentGear = estimateGear(currentRPM, currentSpeed);
+            
+            // Simulate battery voltage (in simulation mode)
+            if (currentBatteryVoltage == 0) {
+                currentBatteryVoltage = 12.4 + (random(-5, 5) / 10.0); // Simulate 11.9V to 12.9V
+            }
             
             displayFormattedData();  // Update serial output
             displayTFTData();        // Update TFT display
+            logDataToSD();           // Log data to SD card
             lastSimDisplayUpdate = millis();
         }
     }
@@ -1387,13 +1769,22 @@ void loop() {
             }
         }
         
+        // Request battery voltage periodically
+        static unsigned long lastBatteryRequest = 0;
+        if (millis() - lastBatteryRequest > 5000) { // Every 5 seconds
+            requestBatteryVoltage();
+            lastBatteryRequest = millis();
+        }
+        
         // Update display with real OBD data
         if (millis() - lastDisplayUpdate >= 500) {
-            // Calculate MPG
+            // Calculate MPG and estimate gear
             currentMPG = calculateMPG(currentMAF, currentSpeed);
+            currentGear = estimateGear(currentRPM, currentSpeed);
             
             displayFormattedData();  // Update serial output
             displayTFTData();        // Update TFT display
+            logDataToSD();           // Log data to SD card
             lastDisplayUpdate = millis();
         }
     }
