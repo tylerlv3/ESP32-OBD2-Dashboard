@@ -51,6 +51,12 @@ void initializeSDCard();
 void logDataToSD();
 void setupWebServer();
 void initializeWiFi();
+void updateGearEfficiency();
+void initializeEfficiencyData();
+void saveEfficiencyToSD();
+void loadEfficiencyFromSD();
+float getBestMPGForGear(int gear);
+int getBestSpeedForGear(int gear);
 
 // Display initialization flag
 static bool firstDisplay = true;   // Flag to indicate first display refresh
@@ -105,6 +111,20 @@ static float currentMPG = 0;    // Miles Per Gallon
 static bool sdCardReady = false;
 static unsigned long lastDataLog = 0;
 static int tripId = 0;
+
+// Gear efficiency tracking
+struct GearEfficiencyData {
+    float totalMPG;
+    int sampleCount;
+    float bestMPG;
+    float worstMPG;
+    int bestSpeed;    // Speed at which best MPG was achieved
+    int worstSpeed;   // Speed at which worst MPG was achieved
+};
+
+// Track efficiency for each gear (0=neutral, 1-5=gears) and speed ranges (10mph increments)
+static GearEfficiencyData gearEfficiency[6][10]; // 6 gears x 10 speed ranges (0-100mph in 10mph increments)
+static unsigned long lastEfficiencyUpdate = 0;
 
 static bool DEBUG = true;  // Set to false to reduce debug output
 static int consecutiveStoppedResponses = 0;
@@ -654,7 +674,9 @@ void setupWebServer() {
                      ".battery{color:#00FFFF;}.gear{color:#FFFF00;}"
                      ".refresh-btn{background:#007acc;color:white;border:none;padding:10px 20px;border-radius:5px;cursor:pointer;}"
                      "</style></head><body><div class='container'><div class='header'>"
-                     "<h1>Tyler's Tacoma Dashboard</h1><button class='refresh-btn' onclick='updateData()'>Refresh</button></div>"
+                     "<h1>Tyler's Tacoma Dashboard</h1>"
+                     "<div class='nav'><a href='/efficiency' style='color:#007acc;text-decoration:none;margin:0 15px;padding:8px 16px;border:1px solid #007acc;border-radius:5px;'>📊 Gear Efficiency</a></div>"
+                     "<button class='refresh-btn' onclick='updateData()'>Refresh</button></div>"
                      "<div class='stats-grid'>"
                      "<div class='stat-card'><div class='stat-value speed' id='speed'>--</div><div class='stat-label'>Speed (mph)</div></div>"
                      "<div class='stat-card'><div class='stat-value rpm' id='rpm'>--</div><div class='stat-label'>RPM</div></div>"
@@ -691,9 +713,273 @@ void setupWebServer() {
         request->send(200, "application/json", response);
     });
     
+    // API endpoint for gear efficiency data
+    server.on("/api/efficiency", HTTP_GET, [](AsyncWebServerRequest *request){
+        JsonDocument doc;
+        JsonArray gears = doc["gears"].to<JsonArray>();
+        
+        for (int gear = 1; gear <= 5; gear++) {
+            JsonObject gearObj = gears.add<JsonObject>();
+            gearObj["gear"] = gear;
+            gearObj["bestMPG"] = getBestMPGForGear(gear);
+            gearObj["bestSpeed"] = getBestSpeedForGear(gear);
+            
+            JsonArray speedRanges = gearObj["speedRanges"].to<JsonArray>();
+            for (int speedRange = 0; speedRange < 10; speedRange++) {
+                GearEfficiencyData* data = &gearEfficiency[gear][speedRange];
+                if (data->sampleCount > 0) {
+                    JsonObject rangeObj = speedRanges.add<JsonObject>();
+                    rangeObj["speedStart"] = speedRange * 10;
+                    rangeObj["speedEnd"] = (speedRange + 1) * 10 - 1;
+                    rangeObj["avgMPG"] = data->totalMPG / data->sampleCount;
+                    rangeObj["bestMPG"] = data->bestMPG;
+                    rangeObj["worstMPG"] = data->worstMPG;
+                    rangeObj["bestSpeed"] = data->bestSpeed;
+                    rangeObj["samples"] = data->sampleCount;
+                }
+            }
+        }
+        
+        String response;
+        serializeJson(doc, response);
+        request->send(200, "application/json", response);
+    });
+    
+    // Gear efficiency analysis page
+    server.on("/efficiency", HTTP_GET, [](AsyncWebServerRequest *request){
+        String html = "<!DOCTYPE html><html><head><title>Gear Efficiency Analysis - Tyler's Tacoma</title>"
+                     "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+                     "<style>body{font-family:Arial;margin:0;padding:20px;background:#1a1a1a;color:#fff;}"
+                     ".container{max-width:1400px;margin:0 auto;}.header{text-align:center;margin-bottom:30px;}"
+                     ".nav{text-align:center;margin-bottom:20px;}"
+                     ".nav a{color:#007acc;text-decoration:none;margin:0 15px;padding:8px 16px;border:1px solid #007acc;border-radius:5px;}"
+                     ".nav a:hover{background:#007acc;color:white;}"
+                     ".gear-section{background:#2a2a2a;margin:20px 0;padding:20px;border-radius:10px;}"
+                     ".gear-title{font-size:1.5em;color:#FFD700;margin-bottom:15px;text-align:center;}"
+                     ".gear-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:15px;margin-bottom:20px;}"
+                     ".summary-card{background:#3a3a3a;padding:15px;border-radius:8px;text-align:center;}"
+                     ".summary-value{font-size:1.3em;font-weight:bold;color:#00FF00;}"
+                     ".summary-label{font-size:0.9em;opacity:0.8;}"
+                     ".speed-table{width:100%;border-collapse:collapse;margin-top:10px;}"
+                     ".speed-table th,.speed-table td{padding:8px;text-align:center;border:1px solid #555;}"
+                     ".speed-table th{background:#555;color:#fff;}"
+                     ".speed-table tr:nth-child(even){background:#333;}"
+                     ".best-mpg{color:#00FF00;font-weight:bold;}"
+                     ".worst-mpg{color:#FF6B6B;}"
+                     ".no-data{color:#888;font-style:italic;}"
+                     ".refresh-btn{background:#007acc;color:white;border:none;padding:10px 20px;border-radius:5px;cursor:pointer;margin:10px;}"
+                     "</style></head><body><div class='container'><div class='header'>"
+                     "<h1>⚙️ Gear Efficiency Analysis</h1>"
+                     "<div class='nav'><a href='/'>← Dashboard</a><button class='refresh-btn' onclick='loadEfficiencyData()'>🔄 Refresh</button></div></div>"
+                     "<div id='efficiencyData'>Loading efficiency data...</div></div>"
+                     "<script>"
+                     "function loadEfficiencyData(){"
+                     "fetch('/api/efficiency').then(r=>r.json()).then(data=>{"
+                     "let html='';"
+                     "if(data.gears.length===0){html='<p class=\"no-data\">No efficiency data collected yet. Drive your Tacoma to start building the database!</p>';}"
+                     "else{"
+                     "data.gears.forEach(gear=>{"
+                     "html+='<div class=\"gear-section\"><div class=\"gear-title\">Gear '+gear.gear+'</div>';"
+                     "html+='<div class=\"gear-summary\">';"
+                     "html+='<div class=\"summary-card\"><div class=\"summary-value\">'+(gear.bestMPG>0?gear.bestMPG.toFixed(1):'N/A')+'</div><div class=\"summary-label\">Best MPG</div></div>';"
+                     "html+='<div class=\"summary-card\"><div class=\"summary-value\">'+(gear.bestSpeed>0?gear.bestSpeed+' mph':'N/A')+'</div><div class=\"summary-label\">Best Speed</div></div>';"
+                     "html+='<div class=\"summary-card\"><div class=\"summary-value\">'+gear.speedRanges.length+'</div><div class=\"summary-label\">Speed Ranges</div></div>';"
+                     "html+='</div>';"
+                     "if(gear.speedRanges.length>0){"
+                     "html+='<table class=\"speed-table\"><tr><th>Speed Range</th><th>Avg MPG</th><th>Best MPG</th><th>Worst MPG</th><th>Best Speed</th><th>Samples</th></tr>';"
+                     "gear.speedRanges.forEach(range=>{"
+                     "let bestClass=range.avgMPG===gear.bestMPG?' best-mpg':'';"
+                     "html+='<tr><td>'+range.speedStart+'-'+range.speedEnd+' mph</td>';"
+                     "html+='<td class=\"'+bestClass+'\">'+range.avgMPG.toFixed(1)+'</td>';"
+                     "html+='<td class=\"best-mpg\">'+range.bestMPG.toFixed(1)+'</td>';"
+                     "html+='<td class=\"worst-mpg\">'+range.worstMPG.toFixed(1)+'</td>';"
+                     "html+='<td>'+range.bestSpeed+' mph</td>';"
+                     "html+='<td>'+range.samples+'</td></tr>';"
+                     "});"
+                     "html+='</table>';"
+                     "}else{html+='<p class=\"no-data\">No data for this gear yet.</p>';}"
+                     "html+='</div>';"
+                     "});"
+                     "}"
+                     "document.getElementById('efficiencyData').innerHTML=html;"
+                     "}).catch(e=>{document.getElementById('efficiencyData').innerHTML='<p class=\"no-data\">Error loading efficiency data: '+e.message+'</p>';});}"
+                     "loadEfficiencyData();setInterval(loadEfficiencyData,10000);"
+                     "</script></body></html>";
+        request->send(200, "text/html", html);
+    });
+    
     // Start server
     server.begin();
     Serial.println("Web server started");
+}
+
+// Initialize gear efficiency data structures
+void initializeEfficiencyData() {
+    for (int gear = 0; gear < 6; gear++) {
+        for (int speedRange = 0; speedRange < 10; speedRange++) {
+            gearEfficiency[gear][speedRange].totalMPG = 0;
+            gearEfficiency[gear][speedRange].sampleCount = 0;
+            gearEfficiency[gear][speedRange].bestMPG = 0;
+            gearEfficiency[gear][speedRange].worstMPG = 999;
+            gearEfficiency[gear][speedRange].bestSpeed = 0;
+            gearEfficiency[gear][speedRange].worstSpeed = 0;
+        }
+    }
+    Serial.println("Gear efficiency data initialized");
+}
+
+// Update gear efficiency tracking
+void updateGearEfficiency() {
+    // Only update if we have valid data and it's been at least 2 seconds
+    if (millis() - lastEfficiencyUpdate < 2000 || currentMPG <= 0 || currentGear == 0 || currentSpeed < 5) {
+        return;
+    }
+    
+    float speedMph = KPH_TO_MPH(currentSpeed);
+    int speedRange = (int)(speedMph / 10); // 0-9 mph = 0, 10-19 mph = 1, etc.
+    
+    // Clamp speed range to valid indices
+    if (speedRange >= 10) speedRange = 9;
+    if (speedRange < 0) speedRange = 0;
+    
+    // Clamp gear to valid range
+    int gear = currentGear;
+    if (gear > 5) gear = 5;
+    if (gear < 1) return; // Skip neutral/unknown
+    
+    GearEfficiencyData* data = &gearEfficiency[gear][speedRange];
+    
+    // Update running average
+    data->totalMPG += currentMPG;
+    data->sampleCount++;
+    
+    // Update best/worst records
+    if (currentMPG > data->bestMPG) {
+        data->bestMPG = currentMPG;
+        data->bestSpeed = (int)speedMph;
+    }
+    
+    if (currentMPG < data->worstMPG) {
+        data->worstMPG = currentMPG;
+        data->worstSpeed = (int)speedMph;
+    }
+    
+    lastEfficiencyUpdate = millis();
+    
+    // Debug output occasionally
+    static unsigned long lastDebugOutput = 0;
+    if (millis() - lastDebugOutput > 10000) { // Every 10 seconds
+        float avgMPG = data->totalMPG / data->sampleCount;
+        Serial.printf("Gear %d @ %d-%dmph: Avg=%.1f MPG, Best=%.1f MPG @ %dmph, Samples=%d\n",
+                     gear, speedRange*10, (speedRange+1)*10-1, avgMPG, data->bestMPG, data->bestSpeed, data->sampleCount);
+        lastDebugOutput = millis();
+    }
+}
+
+// Get best MPG achieved for a specific gear across all speeds
+float getBestMPGForGear(int gear) {
+    if (gear < 1 || gear > 5) return 0;
+    
+    float bestMPG = 0;
+    for (int speedRange = 0; speedRange < 10; speedRange++) {
+        if (gearEfficiency[gear][speedRange].bestMPG > bestMPG) {
+            bestMPG = gearEfficiency[gear][speedRange].bestMPG;
+        }
+    }
+    return bestMPG;
+}
+
+// Get best speed for a specific gear (speed at which best MPG was achieved)
+int getBestSpeedForGear(int gear) {
+    if (gear < 1 || gear > 5) return 0;
+    
+    float bestMPG = 0;
+    int bestSpeed = 0;
+    for (int speedRange = 0; speedRange < 10; speedRange++) {
+        if (gearEfficiency[gear][speedRange].bestMPG > bestMPG) {
+            bestMPG = gearEfficiency[gear][speedRange].bestMPG;
+            bestSpeed = gearEfficiency[gear][speedRange].bestSpeed;
+        }
+    }
+    return bestSpeed;
+}
+
+// Save efficiency data to SD card
+void saveEfficiencyToSD() {
+    if (!sdCardReady) return;
+    
+    auto efficiencyFile = SD.open("/data/efficiency.csv", FILE_WRITE);
+    if (efficiencyFile) {
+        // Write header if file is new
+        if (efficiencyFile.size() == 0) {
+            efficiencyFile.println("gear,speed_range_start,speed_range_end,avg_mpg,best_mpg,worst_mpg,best_speed,worst_speed,sample_count");
+        }
+        
+        // Clear existing data and write fresh data
+        efficiencyFile.seek(0);
+        efficiencyFile.println("gear,speed_range_start,speed_range_end,avg_mpg,best_mpg,worst_mpg,best_speed,worst_speed,sample_count");
+        
+        for (int gear = 1; gear <= 5; gear++) {
+            for (int speedRange = 0; speedRange < 10; speedRange++) {
+                GearEfficiencyData* data = &gearEfficiency[gear][speedRange];
+                if (data->sampleCount > 0) {
+                    float avgMPG = data->totalMPG / data->sampleCount;
+                    efficiencyFile.printf("%d,%d,%d,%.2f,%.2f,%.2f,%d,%d,%d\n",
+                                        gear, speedRange*10, (speedRange+1)*10-1,
+                                        avgMPG, data->bestMPG, data->worstMPG,
+                                        data->bestSpeed, data->worstSpeed, data->sampleCount);
+                }
+            }
+        }
+        
+        efficiencyFile.close();
+        Serial.println("Efficiency data saved to SD card");
+    } else {
+        Serial.println("Error saving efficiency data to SD card");
+    }
+}
+
+// Load efficiency data from SD card
+void loadEfficiencyFromSD() {
+    if (!sdCardReady) return;
+    
+    auto efficiencyFile = SD.open("/data/efficiency.csv");
+    if (efficiencyFile) {
+        Serial.println("Loading efficiency data from SD card...");
+        
+        // Skip header line
+        efficiencyFile.readStringUntil('\n');
+        
+        while (efficiencyFile.available()) {
+            String line = efficiencyFile.readStringUntil('\n');
+            if (line.length() > 0) {
+                // Parse CSV line: gear,speed_range_start,speed_range_end,avg_mpg,best_mpg,worst_mpg,best_speed,worst_speed,sample_count
+                int gear, speedRangeStart, speedRangeEnd, bestSpeed, worstSpeed, sampleCount;
+                float avgMPG, bestMPG, worstMPG;
+                
+                if (sscanf(line.c_str(), "%d,%d,%d,%f,%f,%f,%d,%d,%d",
+                          &gear, &speedRangeStart, &speedRangeEnd, &avgMPG, &bestMPG, &worstMPG,
+                          &bestSpeed, &worstSpeed, &sampleCount) == 9) {
+                    
+                    int speedRange = speedRangeStart / 10;
+                    if (gear >= 1 && gear <= 5 && speedRange >= 0 && speedRange < 10) {
+                        GearEfficiencyData* data = &gearEfficiency[gear][speedRange];
+                        data->totalMPG = avgMPG * sampleCount; // Reconstruct total
+                        data->sampleCount = sampleCount;
+                        data->bestMPG = bestMPG;
+                        data->worstMPG = worstMPG;
+                        data->bestSpeed = bestSpeed;
+                        data->worstSpeed = worstSpeed;
+                    }
+                }
+            }
+        }
+        
+        efficiencyFile.close();
+        Serial.println("Efficiency data loaded from SD card");
+    } else {
+        Serial.println("No existing efficiency data found, starting fresh");
+    }
 }
 
 // Add this new function to display formatted data
@@ -1515,6 +1801,10 @@ void setup() {
   // Initialize SD card for data logging
   initializeSDCard();
   
+  // Initialize efficiency tracking
+  initializeEfficiencyData();
+  loadEfficiencyFromSD();
+  
   // Initialize WiFi and web server (modify credentials above)
   if (strlen(ssid) > 5) { // Only if WiFi credentials are set
     initializeWiFi();
@@ -1658,6 +1948,7 @@ void loop() {
             displayFormattedData();  // Update serial output
             displayTFTData();        // Update TFT display
             logDataToSD();           // Log data to SD card
+            updateGearEfficiency();  // Update efficiency tracking
             lastSimDisplayUpdate = millis();
         }
     }
@@ -1727,6 +2018,15 @@ void loop() {
             displayFormattedData();  // Update serial output
             displayTFTData();        // Update TFT display
             logDataToSD();           // Log data to SD card
+            updateGearEfficiency();  // Update efficiency tracking
+            
+            // Save efficiency data to SD card every 5 minutes
+            static unsigned long lastEfficiencySave = 0;
+            if (millis() - lastEfficiencySave > 300000) { // 5 minutes
+                saveEfficiencyToSD();
+                lastEfficiencySave = millis();
+            }
+            
             lastDisplayUpdate = millis();
         }
     }
