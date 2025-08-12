@@ -1,0 +1,13 @@
+{
+	"folders": [
+		{
+			"name": "ESP32ELMBLE",
+			"path": ".."
+		},
+		{
+			"name": "DroneThing",
+			"path": "../../DroneThing"
+		}
+	],
+	"settings": {}
+}
