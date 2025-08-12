@@ -544,7 +544,7 @@ void initializeSDCard() {
     }
     
     // Create or read trip ID
-    File tripFile = SD.open("/data/tripid.txt", FILE_READ);
+    auto tripFile = SD.open("/data/tripid.txt");
     if (tripFile) {
         tripId = tripFile.parseInt();
         tripFile.close();
@@ -570,7 +570,7 @@ void logDataToSD() {
     char filename[50];
     sprintf(filename, "/data/trip_%d.csv", tripId);
     
-    File dataFile = SD.open(filename, FILE_APPEND);
+    auto dataFile = SD.open(filename, FILE_WRITE);
     if (dataFile) {
         // Create header if file is new
         if (dataFile.size() == 0) {
@@ -644,92 +644,34 @@ void initializeWiFi() {
 void setupWebServer() {
     // Serve main dashboard page
     server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
-        String html = R"(
-<!DOCTYPE html>
-<html>
-<head>
-    <title>Tyler's Tacoma Dashboard</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <style>
-        body { font-family: Arial; margin: 0; padding: 20px; background: #1a1a1a; color: #fff; }
-        .container { max-width: 1200px; margin: 0 auto; }
-        .header { text-align: center; margin-bottom: 30px; }
-        .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 20px; margin-bottom: 30px; }
-        .stat-card { background: #2a2a2a; padding: 20px; border-radius: 10px; text-align: center; }
-        .stat-value { font-size: 2em; font-weight: bold; margin-bottom: 5px; }
-        .stat-label { font-size: 0.9em; opacity: 0.8; }
-        .speed { color: #FFD700; }
-        .rpm { color: #00FF00; }
-        .mpg { color: #FF8C00; }
-        .maf { color: #FF00FF; }
-        .battery { color: #00FFFF; }
-        .gear { color: #FFFF00; }
-        .refresh-btn { background: #007acc; color: white; border: none; padding: 10px 20px; border-radius: 5px; cursor: pointer; }
-        .refresh-btn:hover { background: #005a99; }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="header">
-            <h1>🚗 Tyler's Tacoma Dashboard</h1>
-            <button class="refresh-btn" onclick="updateData()">🔄 Refresh Data</button>
-        </div>
-        
-        <div class="stats-grid">
-            <div class="stat-card">
-                <div class="stat-value speed" id="speed">--</div>
-                <div class="stat-label">Speed (mph)</div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-value rpm" id="rpm">--</div>
-                <div class="stat-label">RPM</div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-value mpg" id="mpg">--</div>
-                <div class="stat-label">MPG</div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-value maf" id="maf">--</div>
-                <div class="stat-label">MAF (g/s)</div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-value battery" id="battery">--</div>
-                <div class="stat-label">Battery (V)</div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-value gear" id="gear">--</div>
-                <div class="stat-label">Gear</div>
-            </div>
-        </div>
-        
-        <div style="text-align: center; margin-top: 20px;">
-            <p>Last updated: <span id="lastUpdate">--</span></p>
-        </div>
-    </div>
-
-    <script>
-        function updateData() {
-            fetch('/api/data')
-                .then(response => response.json())
-                .then(data => {
-                    document.getElementById('speed').textContent = data.speed.toFixed(1);
-                    document.getElementById('rpm').textContent = Math.round(data.rpm);
-                    document.getElementById('mpg').textContent = data.mpg.toFixed(1);
-                    document.getElementById('maf').textContent = data.maf.toFixed(2);
-                    document.getElementById('battery').textContent = data.battery.toFixed(1);
-                    document.getElementById('gear').textContent = data.gear == 0 ? 'N/A' : data.gear;
-                    document.getElementById('lastUpdate').textContent = new Date().toLocaleTimeString();
-                })
-                .catch(error => console.error('Error:', error));
-        }
-        
-        // Update data every 2 seconds
-        setInterval(updateData, 2000);
-        updateData(); // Initial load
-    </script>
-</body>
-</html>
-        )";
+        String html = "<!DOCTYPE html><html><head><title>Tyler's Tacoma Dashboard</title>"
+                     "<style>body{font-family:Arial;margin:0;padding:20px;background:#1a1a1a;color:#fff;}"
+                     ".container{max-width:1200px;margin:0 auto;}.header{text-align:center;margin-bottom:30px;}"
+                     ".stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:20px;}"
+                     ".stat-card{background:#2a2a2a;padding:20px;border-radius:10px;text-align:center;}"
+                     ".stat-value{font-size:2em;font-weight:bold;margin-bottom:5px;}.stat-label{font-size:0.9em;opacity:0.8;}"
+                     ".speed{color:#FFD700;}.rpm{color:#00FF00;}.mpg{color:#FF8C00;}.maf{color:#FF00FF;}"
+                     ".battery{color:#00FFFF;}.gear{color:#FFFF00;}"
+                     ".refresh-btn{background:#007acc;color:white;border:none;padding:10px 20px;border-radius:5px;cursor:pointer;}"
+                     "</style></head><body><div class='container'><div class='header'>"
+                     "<h1>Tyler's Tacoma Dashboard</h1><button class='refresh-btn' onclick='updateData()'>Refresh</button></div>"
+                     "<div class='stats-grid'>"
+                     "<div class='stat-card'><div class='stat-value speed' id='speed'>--</div><div class='stat-label'>Speed (mph)</div></div>"
+                     "<div class='stat-card'><div class='stat-value rpm' id='rpm'>--</div><div class='stat-label'>RPM</div></div>"
+                     "<div class='stat-card'><div class='stat-value mpg' id='mpg'>--</div><div class='stat-label'>MPG</div></div>"
+                     "<div class='stat-card'><div class='stat-value maf' id='maf'>--</div><div class='stat-label'>MAF (g/s)</div></div>"
+                     "<div class='stat-card'><div class='stat-value battery' id='battery'>--</div><div class='stat-label'>Battery (V)</div></div>"
+                     "<div class='stat-card'><div class='stat-value gear' id='gear'>--</div><div class='stat-label'>Gear</div></div>"
+                     "</div><div style='text-align:center;margin-top:20px;'><p>Last updated: <span id='lastUpdate'>--</span></p></div></div>"
+                     "<script>function updateData(){fetch('/api/data').then(r=>r.json()).then(d=>{"
+                     "document.getElementById('speed').textContent=d.speed.toFixed(1);"
+                     "document.getElementById('rpm').textContent=Math.round(d.rpm);"
+                     "document.getElementById('mpg').textContent=d.mpg.toFixed(1);"
+                     "document.getElementById('maf').textContent=d.maf.toFixed(2);"
+                     "document.getElementById('battery').textContent=d.battery.toFixed(1);"
+                     "document.getElementById('gear').textContent=d.gear==0?'N/A':d.gear;"
+                     "document.getElementById('lastUpdate').textContent=new Date().toLocaleTimeString();})}"
+                     "setInterval(updateData,2000);updateData();</script></body></html>";
         request->send(200, "text/html", html);
     });
     
