@@ -17,9 +17,13 @@ TFT_eSPI tft = TFT_eSPI();
 // Web server instance
 AsyncWebServer server(80);
 
-// WiFi credentials - modify these for your network
-const char* ssid = "Your_WiFi_Name";
-const char* password = "Your_WiFi_Password";
+// WiFi Access Point settings (ESP32 creates its own hotspot)
+const char* ap_ssid = "Tacoma-Dashboard";
+const char* ap_password = "tacoma123";
+
+// Optional: Connect to home WiFi (leave blank to only use AP mode)
+const char* sta_ssid = "";  // Your home WiFi name (optional)
+const char* sta_password = "";  // Your home WiFi password (optional)
 
 // SD card CS pin (adjust based on your wiring)
 #define SD_CS_PIN 5
@@ -624,44 +628,45 @@ void logDataToSD() {
     }
 }
 
-// Initialize WiFi connection
+// Initialize WiFi in Access Point mode
 void initializeWiFi() {
-    Serial.println("Connecting to WiFi...");
-    WiFi.begin(ssid, password);
+    // Create WiFi hotspot
+    Serial.println("Creating WiFi hotspot...");
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(ap_ssid, ap_password);
     
-    int attempts = 0;
-    while (WiFi.status() != WL_CONNECTED && attempts < 20) {
-        delay(500);
-        Serial.print(".");
-        attempts++;
-    }
+    IPAddress IP = WiFi.softAPIP();
+    Serial.println("WiFi hotspot created!");
+    Serial.print("SSID: ");
+    Serial.println(ap_ssid);
+    Serial.print("Password: ");
+    Serial.println(ap_password);
+    Serial.print("Dashboard URL: http://");
+    Serial.println(IP);
     
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.println("");
-        Serial.println("WiFi connected!");
-        Serial.print("IP address: ");
-        Serial.println(WiFi.localIP());
-        
-        // Display IP on TFT briefly
-        tft.fillScreen(TFT_BACKGROUND);
-        tft.setTextColor(TFT_TEXT);
-        tft.setTextSize(1);
-        tft.setCursor(10, 10);
-        tft.println("WiFi Connected!");
-        tft.setCursor(10, 30);
-        tft.print("IP: ");
-        tft.println(WiFi.localIP());
-        tft.setCursor(10, 50);
-        tft.println("Dashboard: http://");
-        tft.setCursor(10, 70);
-        tft.print(WiFi.localIP());
-        delay(3000);
-        
-        // Reset display flag to refresh main screen
-        firstDisplay = true;
-    } else {
-        Serial.println("WiFi connection failed");
-    }
+    // Display info on TFT
+    tft.fillScreen(TFT_BACKGROUND);
+    tft.setTextColor(TFT_TEXT);
+    tft.setTextSize(1);
+    tft.setCursor(10, 10);
+    tft.println("WiFi Hotspot Active!");
+    tft.setCursor(10, 30);
+    tft.print("SSID: ");
+    tft.println(ap_ssid);
+    tft.setCursor(10, 50);
+    tft.print("Pass: ");
+    tft.println(ap_password);
+    tft.setCursor(10, 70);
+    tft.println("Connect your phone to");
+    tft.setCursor(10, 90);
+    tft.println("this WiFi, then go to:");
+    tft.setCursor(10, 110);
+    tft.print("http://");
+    tft.println(IP);
+    delay(5000);
+    
+    // Reset display flag to refresh main screen
+    firstDisplay = true;
 }
 
 // Setup web server endpoints
@@ -1781,13 +1786,9 @@ void setup() {
   initializeEfficiencyData();
   loadEfficiencyFromSD();
   
-  // Initialize WiFi and web server (modify credentials above)
-  if (strlen(ssid) > 5) { // Only if WiFi credentials are set
-    initializeWiFi();
-    if (WiFi.status() == WL_CONNECTED) {
-      setupWebServer();
-    }
-  }
+  // Initialize WiFi hotspot and web server
+  initializeWiFi();
+  setupWebServer();
 }
 
 void loop() {
