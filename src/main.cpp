@@ -531,14 +531,20 @@ int estimateGear(float rpm, float speedKmh) {
     // Calculate RPM per MPH ratio
     float rpmPerMph = rpm / speedMph;
     
-    // Typical gear ratios for manual transmission (RPM per MPH)
-    // These values may need adjustment based on your specific vehicle
-    // 1998 Toyota Tacoma 5-speed manual approximate ratios:
-    if (rpmPerMph > 180) return 1;      // 1st gear: ~200+ RPM/MPH
-    else if (rpmPerMph > 120) return 2; // 2nd gear: ~140 RPM/MPH  
-    else if (rpmPerMph > 85) return 3;  // 3rd gear: ~100 RPM/MPH
-    else if (rpmPerMph > 65) return 4;  // 4th gear: ~75 RPM/MPH
-    else if (rpmPerMph > 45) return 5;  // 5th gear: ~55 RPM/MPH
+    // Debug output for gear tuning (optional - can comment out)
+    static unsigned long lastGearDebug = 0;
+    if (millis() - lastGearDebug > 3000) { // Every 3 seconds
+        Serial.printf("Gear Debug: %.0f RPM @ %.1f mph = %.1f RPM/MPH\n", rpm, speedMph, rpmPerMph);
+        lastGearDebug = millis();
+    }
+    
+    // Adjusted gear ratios for 1998 Toyota Tacoma 5-speed manual
+    // Calibrated based on real-world testing - higher thresholds for accurate detection
+    if (rpmPerMph > 200) return 1;      // 1st gear: ~220+ RPM/MPH  
+    else if (rpmPerMph > 140) return 2; // 2nd gear: ~160 RPM/MPH (was detecting as 3rd)
+    else if (rpmPerMph > 100) return 3; // 3rd gear: ~120 RPM/MPH (was detecting as 5th)  
+    else if (rpmPerMph > 75) return 4;  // 4th gear: ~85 RPM/MPH
+    else if (rpmPerMph > 50) return 5;  // 5th gear: ~60 RPM/MPH
     else return 0; // Probably coasting or error
 }
 
