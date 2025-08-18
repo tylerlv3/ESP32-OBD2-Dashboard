@@ -7,8 +7,9 @@
 #include <WiFi.h>
 #include <ESPAsyncWebServer.h>
 #include <ArduinoJson.h>
-#include <SD.h>
-#include <SPI.h>
+#include "FS.h"
+#include "SD.h"
+#include "SPI.h"
 
 // Create TFT instance
 TFT_eSPI tft = TFT_eSPI();
@@ -564,7 +565,7 @@ void initializeSDCard() {
     }
     
     // Create or read trip ID
-    auto tripFile = SD.open("/data/tripid.txt");
+    File tripFile = SD.open("/data/tripid.txt");
     if (tripFile) {
         tripId = tripFile.parseInt();
         tripFile.close();
@@ -590,10 +591,13 @@ void logDataToSD() {
     char filename[50];
     sprintf(filename, "/data/trip_%d.csv", tripId);
     
-    auto dataFile = SD.open(filename, FILE_WRITE);
+    // Check if file exists to determine if we need a header
+    bool fileExists = SD.exists(filename);
+    
+    File dataFile = SD.open(filename, FILE_APPEND);
     if (dataFile) {
-        // Create header if file is new
-        if (dataFile.size() == 0) {
+        // Add header if this is a new file
+        if (!fileExists) {
             dataFile.println("timestamp,speed_mph,rpm,maf_gs,mpg,battery_v,gear,temp_c");
         }
         
@@ -908,15 +912,17 @@ int getBestSpeedForGear(int gear) {
 void saveEfficiencyToSD() {
     if (!sdCardReady) return;
     
-    auto efficiencyFile = SD.open("/data/efficiency.csv", FILE_WRITE);
+    File efficiencyFile = SD.open("/data/efficiency.csv", FILE_WRITE);
     if (efficiencyFile) {
         // Write header if file is new
         if (efficiencyFile.size() == 0) {
             efficiencyFile.println("gear,speed_range_start,speed_range_end,avg_mpg,best_mpg,worst_mpg,best_speed,worst_speed,sample_count");
         }
         
-        // Clear existing data and write fresh data
-        efficiencyFile.seek(0);
+        // For ESP32 SD, we need to close and reopen to truncate
+        efficiencyFile.close();
+        SD.remove("/data/efficiency.csv");
+        efficiencyFile = SD.open("/data/efficiency.csv", FILE_WRITE);
         efficiencyFile.println("gear,speed_range_start,speed_range_end,avg_mpg,best_mpg,worst_mpg,best_speed,worst_speed,sample_count");
         
         for (int gear = 1; gear <= 5; gear++) {
@@ -943,7 +949,7 @@ void saveEfficiencyToSD() {
 void loadEfficiencyFromSD() {
     if (!sdCardReady) return;
     
-    auto efficiencyFile = SD.open("/data/efficiency.csv");
+    File efficiencyFile = SD.open("/data/efficiency.csv");
     if (efficiencyFile) {
         Serial.println("Loading efficiency data from SD card...");
         
