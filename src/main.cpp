@@ -1149,30 +1149,30 @@ void displayFullModeData(float lastRpm, float lastSpeed, float lastMaf, float la
         tft.print(currentMAF, 1);
         tft.print(" g/s");
         
-        // Update MPG display
+        // Update MPG display (moved down to avoid overlap)
         tft.setTextColor(TFT_TEXT);
         tft.setTextSize(1);
-        tft.setCursor(20, 170);
+        tft.setCursor(20, 195);
         tft.print("Fuel Economy:");
         
         // Clear previous value area
-        tft.fillRect(20, 185, 200, 25, TFT_BACKGROUND);
+        tft.fillRect(20, 210, 200, 25, TFT_BACKGROUND);
         
         // Display new value
         tft.setTextColor(TFT_MPG);
         tft.setTextSize(2);
-        tft.setCursor(20, 185);
+        tft.setCursor(20, 210);
         tft.print(currentMPG, 1);
         tft.print(" MPG");
         
-        // Update Battery Voltage display
+        // Update Battery Voltage display (moved down to make room)
         tft.setTextColor(TFT_TEXT);
         tft.setTextSize(1);
-        tft.setCursor(20, 215);
+        tft.setCursor(20, 240);
         tft.print("Battery:");
         
         // Clear previous value area
-        tft.fillRect(20, 230, 100, 20, TFT_BACKGROUND);
+        tft.fillRect(20, 255, 100, 20, TFT_BACKGROUND);
         
         // Display new value with color coding
         if (currentBatteryVoltage > 12.6) {
@@ -1183,23 +1183,23 @@ void displayFullModeData(float lastRpm, float lastSpeed, float lastMaf, float la
             tft.setTextColor(TFT_RED); // Low voltage
         }
         tft.setTextSize(1);
-        tft.setCursor(20, 230);
+        tft.setCursor(20, 255);
         tft.print(currentBatteryVoltage, 1);
         tft.print("V");
         
-        // Update Gear display
+        // Update Gear display (made larger and repositioned)
         tft.setTextColor(TFT_TEXT);
         tft.setTextSize(1);
-        tft.setCursor(130, 215);
+        tft.setCursor(130, 240);
         tft.print("Gear:");
         
-        // Clear previous value area
-        tft.fillRect(130, 230, 80, 20, TFT_BACKGROUND);
+        // Clear previous value area (larger area for bigger text)
+        tft.fillRect(130, 250, 100, 30, TFT_BACKGROUND);
         
-        // Display gear with color coding
+        // Display gear with larger, more visible text
         tft.setTextColor(TFT_CYAN);
-        tft.setTextSize(1);
-        tft.setCursor(130, 230);
+        tft.setTextSize(2); // Increased from 1 to 2 for better visibility
+        tft.setCursor(130, 255);
         if (currentGear == 0) {
             tft.print("N/A");
         } else {
