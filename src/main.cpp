@@ -3,7 +3,7 @@
 #include <BLEUtils.h>
 #include <BLEClient.h>
 #include <BLEScan.h>
-#include <TFT_eSPI.h>  // Include TFT library
+#include <TFT_eSPI.h>
 #include <WiFi.h>
 #include <ESPAsyncWebServer.h>
 #include <ArduinoJson.h>
@@ -91,13 +91,13 @@ static int simPhase = 0;              // Current phase in the simulation pattern
 static unsigned long phaseStartTime = 0;  // When the current phase started
 static int phaseDuration = 0;         // Duration of current phase in ms
 
-// Replace with your ELM327’s advertised name or known MAC
+
 static const char* TARGET_NAME = "VEEPEAK";
 
 // Update to match the discovered service UUID
 static BLEUUID serviceUUID("0000fff0-0000-1000-8000-00805f9b34fb");  
-static BLEUUID txCharUUID ("0000fff2-0000-1000-8000-00805f9b34fb");  // Typical write characteristic
-static BLEUUID rxCharUUID ("0000fff1-0000-1000-8000-00805f9b34fb");  // Typical notify characteristic
+static BLEUUID txCharUUID ("0000fff2-0000-1000-8000-00805f9b34fb");  // Write
+static BLEUUID rxCharUUID ("0000fff1-0000-1000-8000-00805f9b34fb");  // Read
 
 static bool doConnect  = false;
 static bool connected  = false;
@@ -127,12 +127,12 @@ struct GearEfficiencyData {
     int sampleCount;
     float bestMPG;
     float worstMPG;
-    int bestSpeed;    // Speed at which best MPG was achieved
-    int worstSpeed;   // Speed at which worst MPG was achieved
+    int bestSpeed; 
+    int worstSpeed;
 };
 
 // Track efficiency for each gear (0=neutral, 1-5=gears) and speed ranges (10mph increments)
-static GearEfficiencyData gearEfficiency[6][10]; // 6 gears x 10 speed ranges (0-100mph in 10mph increments)
+static GearEfficiencyData gearEfficiency[6][10];
 static unsigned long lastEfficiencyUpdate = 0;
 
 static bool DEBUG = true;  // Set to false to reduce debug output
@@ -146,10 +146,10 @@ static const uint8_t PID_LIST[] = {0x0C, 0x0D, 0x10}; // RPM, Speed, MAF
 static const int PID_COUNT = 3;
 
 // Add GPIO pin definition for a button to toggle simulation mode
-#define SIMULATION_BUTTON_PIN 0    // GPIO0 is typically the BOOT button on most ESP32 boards
+#define SIMULATION_BUTTON_PIN 0 
 
 // Define potentiometer-related constants
-#define POT_PIN 34  // Analog pin for the potentiometer (adjust as needed)
+#define POT_PIN 34  // Analog pin for the potentiometer
 #define NUM_DISPLAY_MODES 3  // Number of display modes
 
 // Display mode constants
@@ -251,7 +251,6 @@ static void notifyCallback(
         
         // Check for battery voltage response (ATRV command)
         if (completeResp.indexOf("V") >= 0 && completeResp.indexOf(".") >= 0) {
-            // Look for voltage pattern like "12.4V"
             int vPos = completeResp.indexOf("V");
             if (vPos > 2) {
                 // Extract voltage value before the "V"
@@ -263,7 +262,7 @@ static void notifyCallback(
                 }
                 
                 float voltage = voltageStr.toFloat();
-                if (voltage > 8.0 && voltage < 18.0) { // Reasonable voltage range
+                if (voltage > 8.0 && voltage < 18.0) {
                     currentBatteryVoltage = voltage;
                     if (DEBUG) {
                         Serial.print("Battery Voltage: ");
@@ -348,7 +347,7 @@ void sendCommand(const char* cmd, int delayMs = 250) {
     Serial.print("Sending: ");
     Serial.println(cmd);
     pTxChar->writeValue(cmd);
-    delay(delayMs);  // Give device time to respond
+    delay(delayMs);  // Give elm time to respond
 }
 
 void initializeOBD() {
@@ -363,7 +362,7 @@ void initializeOBD() {
     sendCommand("ATH1\r");           // Headers ON
     sendCommand("ATST96\r");         // Set timeout to 6 seconds
     
-    // Try ISO 9141-2 (Protocol 3) first - known to work with 1998 Tacoma
+    // Try ISO 9141-2 (Protocol 3)
     Serial.println("Trying ISO 9141-2...");
     sendCommand("ATSP3\r", 1000);    // Set Protocol to ISO 9141-2
     sendCommand("ATAT1\r");          // Enable adaptive timing
@@ -544,11 +543,11 @@ int estimateGear(float rpm, float speedKmh) {
     
     // Adjusted gear ratios for 1998 Toyota Tacoma 5-speed manual
     // Calibrated based on real-world testing - higher thresholds for accurate detection
-    if (rpmPerMph > 200) return 1;      // 1st gear: ~220+ RPM/MPH  
-    else if (rpmPerMph > 140) return 2; // 2nd gear: ~160 RPM/MPH (was detecting as 3rd)
-    else if (rpmPerMph > 100) return 3; // 3rd gear: ~120 RPM/MPH (was detecting as 5th)  
-    else if (rpmPerMph > 75) return 4;  // 4th gear: ~85 RPM/MPH
-    else if (rpmPerMph > 50) return 5;  // 5th gear: ~60 RPM/MPH
+    if (rpmPerMph > 140) return 1;      // 1st gear: ~220+ RPM/MPH  
+    else if (rpmPerMph > 85) return 2; // 2nd gear: ~160 RPM/MPH (was detecting as 3rd)
+    else if (rpmPerMph > 50) return 3; // 3rd gear: ~120 RPM/MPH (was detecting as 5th)  
+    else if (rpmPerMph > 35) return 4;  // 4th gear: ~85 RPM/MPH
+    else if (rpmPerMph > 20) return 5;  // 5th gear: ~60 RPM/MPH
     else return 0; // Probably coasting or error
 }
 
@@ -1213,8 +1212,19 @@ void displayFullModeData(float lastRpm, float lastSpeed, float lastMaf, float la
         if (currentGear == 0) {
             tft.print("N/A");
         } else {
-            tft.print(currentGear);
-            tft.print("th");
+            if (currentGear == 1) {
+                tft.print(currentGear);
+                tft.print("st");
+            } else if (currentGear == 2) {
+                tft.print(currentGear);
+                tft.print("nd");
+            } else if (currentGear == 3) {
+                tft.print(currentGear);
+                tft.print("rd");
+            } else {
+                tft.print(currentGear);
+                tft.print("th");
+            }
         }
     }
 }
