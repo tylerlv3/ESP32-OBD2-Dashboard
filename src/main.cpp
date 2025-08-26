@@ -25,8 +25,12 @@ const char* ap_password = "tacoma123";
 const char* sta_ssid = "";  // Your home WiFi name (optional)
 const char* sta_password = "";  // Your home WiFi password (optional)
 
-// SD card CS pin (adjust based on your wiring)
-#define SD_CS_PIN 5
+// SD card wiring:
+// D14 -> CS (Chip Select)
+// D27 -> MISO (Master In Slave Out) 
+// D26 -> SCK (Serial Clock)
+// D25 -> MOSI (Master Out Slave In)
+#define SD_CS_PIN 14
 
 // Define colors
 #define TFT_BACKGROUND TFT_BLACK
