@@ -3,10 +3,34 @@
 #include <BLEUtils.h>
 #include <BLEClient.h>
 #include <BLEScan.h>
-#include <TFT_eSPI.h>  // Include TFT library
+#include <TFT_eSPI.h>
+#include <WiFi.h>
+#include <ESPAsyncWebServer.h>
+#include <ArduinoJson.h>
+#include "FS.h"
+#include "SD.h"
+#include "SPI.h"
 
 // Create TFT instance
 TFT_eSPI tft = TFT_eSPI();
+
+// Web server instance
+AsyncWebServer server(80);
+
+// WiFi Access Point settings (ESP32 creates its own hotspot)
+const char* ap_ssid = "Tacoma-Dashboard";
+const char* ap_password = "tacoma123";
+
+// Optional: Connect to home WiFi (leave blank to only use AP mode)
+const char* sta_ssid = "";  // Your home WiFi name (optional)
+const char* sta_password = "";  // Your home WiFi password (optional)
+
+// SD card wiring:
+// D14 -> CS (Chip Select)
+// D27 -> MISO (Master In Slave Out) 
+// D26 -> SCK (Serial Clock)
+// D25 -> MOSI (Master Out Slave In)
+#define SD_CS_PIN 14
 
 // Define colors
 #define TFT_BACKGROUND TFT_BLACK
@@ -24,12 +48,24 @@ TFT_eSPI tft = TFT_eSPI();
 void updateSimulatedValues();
 void displayFormattedData();
 void displayTFTData();
-void displayFullModeData(float lastRpm, float lastSpeed, float lastMaf, float lastMpg);
+void displayFullModeData(float lastRpm, float lastSpeed, float lastMaf, float lastMpg, float lastBatteryVoltage, int lastGear);
 void displayMpgModeData(float lastMpg, float lastSpeed);
 void displaySpeedModeData(float lastSpeed, float lastRpm);
 void runSimulationPattern();
 void updateSimulatedValuesBasedOnPhase();
 float calculateMPG(float mafGramsPerSecond, float speedKmh);
+int estimateGear(float rpm, float speedKmh);
+void requestBatteryVoltage();
+void initializeSDCard();
+void logDataToSD();
+void setupWebServer();
+void initializeWiFi();
+void updateGearEfficiency();
+void initializeEfficiencyData();
+void saveEfficiencyToSD();
+void loadEfficiencyFromSD();
+float getBestMPGForGear(int gear);
+int getBestSpeedForGear(int gear);
 
 // Display initialization flag
 static bool firstDisplay = true;   // Flag to indicate first display refresh
@@ -55,13 +91,13 @@ static int simPhase = 0;              // Current phase in the simulation pattern
 static unsigned long phaseStartTime = 0;  // When the current phase started
 static int phaseDuration = 0;         // Duration of current phase in ms
 
-// Replace with your ELM327’s advertised name or known MAC
+
 static const char* TARGET_NAME = "VEEPEAK";
 
 // Update to match the discovered service UUID
 static BLEUUID serviceUUID("0000fff0-0000-1000-8000-00805f9b34fb");  
-static BLEUUID txCharUUID ("0000fff2-0000-1000-8000-00805f9b34fb");  // Typical write characteristic
-static BLEUUID rxCharUUID ("0000fff1-0000-1000-8000-00805f9b34fb");  // Typical notify characteristic
+static BLEUUID txCharUUID ("0000fff2-0000-1000-8000-00805f9b34fb");  // Write
+static BLEUUID rxCharUUID ("0000fff1-0000-1000-8000-00805f9b34fb");  // Read
 
 static bool doConnect  = false;
 static bool connected  = false;
@@ -75,8 +111,29 @@ static unsigned long supportedPIDs = 0; // Bitmap of supported PIDs 01-20
 static float currentMAF = 0;    // Mass Air Flow in g/s
 static float currentSpeed = 0;  // Vehicle Speed in km/h
 static float currentRPM = 0;    // Engine RPM
+static float currentBatteryVoltage = 0; // Battery voltage in volts
+static int currentGear = 0;     // Estimated gear (0 = neutral/unknown, 1-5 = gears)
 static unsigned long lastMPGCalc = 0;
 static float currentMPG = 0;    // Miles Per Gallon
+
+// Data logging variables
+static bool sdCardReady = false;
+static unsigned long lastDataLog = 0;
+static int tripId = 0;
+
+// Gear efficiency tracking
+struct GearEfficiencyData {
+    float totalMPG;
+    int sampleCount;
+    float bestMPG;
+    float worstMPG;
+    int bestSpeed; 
+    int worstSpeed;
+};
+
+// Track efficiency for each gear (0=neutral, 1-5=gears) and speed ranges (10mph increments)
+static GearEfficiencyData gearEfficiency[6][10];
+static unsigned long lastEfficiencyUpdate = 0;
 
 static bool DEBUG = true;  // Set to false to reduce debug output
 static int consecutiveStoppedResponses = 0;
@@ -89,10 +146,10 @@ static const uint8_t PID_LIST[] = {0x0C, 0x0D, 0x10}; // RPM, Speed, MAF
 static const int PID_COUNT = 3;
 
 // Add GPIO pin definition for a button to toggle simulation mode
-#define SIMULATION_BUTTON_PIN 0    // GPIO0 is typically the BOOT button on most ESP32 boards
+#define SIMULATION_BUTTON_PIN 0 
 
 // Define potentiometer-related constants
-#define POT_PIN 34  // Analog pin for the potentiometer (adjust as needed)
+#define POT_PIN 34  // Analog pin for the potentiometer
 #define NUM_DISPLAY_MODES 3  // Number of display modes
 
 // Display mode constants
@@ -192,6 +249,30 @@ static void notifyCallback(
             }
         }
         
+        // Check for battery voltage response (ATRV command)
+        if (completeResp.indexOf("V") >= 0 && completeResp.indexOf(".") >= 0) {
+            int vPos = completeResp.indexOf("V");
+            if (vPos > 2) {
+                // Extract voltage value before the "V"
+                String voltageStr = "";
+                for (int i = vPos - 1; i >= 0; i--) {
+                    char c = completeResp.charAt(i);
+                    if (c == ' ' || c == '\r' || c == '\n') break;
+                    voltageStr = c + voltageStr;
+                }
+                
+                float voltage = voltageStr.toFloat();
+                if (voltage > 8.0 && voltage < 18.0) {
+                    currentBatteryVoltage = voltage;
+                    if (DEBUG) {
+                        Serial.print("Battery Voltage: ");
+                        Serial.print(voltage, 1);
+                        Serial.println("V");
+                    }
+                }
+            }
+        }
+        
         // Check for initialization success
         if (completeResp.indexOf("BUS INIT: OK") >= 0) {
             Serial.println("Bus initialization successful");
@@ -266,7 +347,7 @@ void sendCommand(const char* cmd, int delayMs = 250) {
     Serial.print("Sending: ");
     Serial.println(cmd);
     pTxChar->writeValue(cmd);
-    delay(delayMs);  // Give device time to respond
+    delay(delayMs);  // Give elm time to respond
 }
 
 void initializeOBD() {
@@ -281,7 +362,7 @@ void initializeOBD() {
     sendCommand("ATH1\r");           // Headers ON
     sendCommand("ATST96\r");         // Set timeout to 6 seconds
     
-    // Try ISO 9141-2 (Protocol 3) first - known to work with 1998 Tacoma
+    // Try ISO 9141-2 (Protocol 3)
     Serial.println("Trying ISO 9141-2...");
     sendCommand("ATSP3\r", 1000);    // Set Protocol to ISO 9141-2
     sendCommand("ATAT1\r");          // Enable adaptive timing
@@ -439,6 +520,458 @@ float calculateMPG(float mafGramsPerSecond, float speedKmh) {
     return mpg;
 }
 
+// Estimate gear based on RPM and speed for manual transmission
+// These ratios are approximate for a typical manual transmission
+int estimateGear(float rpm, float speedKmh) {
+    // Skip calculation if we don't have valid data
+    if (rpm <= 500 || speedKmh < 1) {
+        return 0; // Neutral or stopped
+    }
+    
+    // Convert speed to mph for calculations
+    float speedMph = KPH_TO_MPH(speedKmh);
+    
+    // Calculate RPM per MPH ratio
+    float rpmPerMph = rpm / speedMph;
+    
+    // Debug output for gear tuning (optional - can comment out)
+    static unsigned long lastGearDebug = 0;
+    if (millis() - lastGearDebug > 3000) { // Every 3 seconds
+        Serial.printf("Gear Debug: %.0f RPM @ %.1f mph = %.1f RPM/MPH\n", rpm, speedMph, rpmPerMph);
+        lastGearDebug = millis();
+    }
+    
+    // Adjusted gear ratios for 1998 Toyota Tacoma 5-speed manual
+    // Calibrated based on real-world testing - higher thresholds for accurate detection
+    if (rpmPerMph > 140) return 1;      // 1st gear: ~220+ RPM/MPH  
+    else if (rpmPerMph > 85) return 2; // 2nd gear: ~160 RPM/MPH (was detecting as 3rd)
+    else if (rpmPerMph > 50) return 3; // 3rd gear: ~120 RPM/MPH (was detecting as 5th)  
+    else if (rpmPerMph > 35) return 4;  // 4th gear: ~85 RPM/MPH
+    else if (rpmPerMph > 20) return 5;  // 5th gear: ~60 RPM/MPH
+    else return 0; // Probably coasting or error
+}
+
+// Request battery voltage from ELM327
+void requestBatteryVoltage() {
+    if (!connected || !pTxChar) return;
+    
+    // ATRV command gets the battery voltage
+    sendCommand("ATRV\r", 500);
+}
+
+// Initialize SD card for data logging
+void initializeSDCard() {
+    Serial.println("Initializing SD card...");
+    
+    if (!SD.begin(SD_CS_PIN)) {
+        Serial.println("SD card initialization failed!");
+        sdCardReady = false;
+        return;
+    }
+    
+    Serial.println("SD card initialized successfully");
+    sdCardReady = true;
+    
+    // Create data directory if it doesn't exist
+    if (!SD.exists("/data")) {
+        SD.mkdir("/data");
+    }
+    
+    // Create or read trip ID
+    File tripFile = SD.open("/data/tripid.txt");
+    if (tripFile) {
+        tripId = tripFile.parseInt();
+        tripFile.close();
+    } else {
+        tripId = 1;
+    }
+    
+    // Increment trip ID for this session
+    tripId++;
+    tripFile = SD.open("/data/tripid.txt", FILE_WRITE);
+    if (tripFile) {
+        tripFile.println(tripId);
+        tripFile.close();
+    }
+    
+    Serial.printf("Trip ID: %d\n", tripId);
+}
+
+// Log data to SD card
+void logDataToSD() {
+    if (!sdCardReady || millis() - lastDataLog < 1000) return; // Log every second
+    
+    char filename[50];
+    sprintf(filename, "/data/trip_%d.csv", tripId);
+    
+    // Check if file exists to determine if we need a header
+    bool fileExists = SD.exists(filename);
+    
+    File dataFile = SD.open(filename, FILE_APPEND);
+    if (dataFile) {
+        // Add header if this is a new file
+        if (!fileExists) {
+            dataFile.println("timestamp,speed_mph,rpm,maf_gs,mpg,battery_v,gear,temp_c");
+        }
+        
+        // Log current data
+        unsigned long timestamp = millis() / 1000; // Convert to seconds
+        dataFile.printf("%lu,%.1f,%d,%.2f,%.1f,%.1f,%d,0\n",
+            timestamp,
+            KPH_TO_MPH(currentSpeed),
+            (int)currentRPM,
+            currentMAF,
+            currentMPG,
+            currentBatteryVoltage,
+            currentGear
+        );
+        
+        dataFile.close();
+        lastDataLog = millis();
+        
+        if (DEBUG) {
+            Serial.printf("Data logged to %s\n", filename);
+        }
+    } else {
+        Serial.println("Error opening data file for writing");
+    }
+}
+
+// Initialize WiFi in Access Point mode
+void initializeWiFi() {
+    // Create WiFi hotspot
+    Serial.println("Creating WiFi hotspot...");
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(ap_ssid, ap_password);
+    
+    IPAddress IP = WiFi.softAPIP();
+    Serial.println("WiFi hotspot created!");
+    Serial.print("SSID: ");
+    Serial.println(ap_ssid);
+    Serial.print("Password: ");
+    Serial.println(ap_password);
+    Serial.print("Dashboard URL: http://");
+    Serial.println(IP);
+    
+    // Display info on TFT
+    tft.fillScreen(TFT_BACKGROUND);
+    tft.setTextColor(TFT_TEXT);
+    tft.setTextSize(1);
+    tft.setCursor(10, 10);
+    tft.println("WiFi Hotspot Active!");
+    tft.setCursor(10, 30);
+    tft.print("SSID: ");
+    tft.println(ap_ssid);
+    tft.setCursor(10, 50);
+    tft.print("Pass: ");
+    tft.println(ap_password);
+    tft.setCursor(10, 70);
+    tft.println("Connect your phone to");
+    tft.setCursor(10, 90);
+    tft.println("this WiFi, then go to:");
+    tft.setCursor(10, 110);
+    tft.print("http://");
+    tft.println(IP);
+    delay(5000);
+    
+    // Reset display flag to refresh main screen
+    firstDisplay = true;
+}
+
+// Setup web server endpoints
+void setupWebServer() {
+    // Serve main dashboard page (compressed)
+    server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
+        request->send(200, "text/html",
+            "<!DOCTYPE html><html><head><title>Tacoma Dashboard</title>"
+            "<style>body{font-family:Arial;margin:0;padding:20px;background:#1a1a1a;color:#fff}"
+            ".container{max-width:1200px;margin:0 auto}.header{text-align:center;margin-bottom:30px}"
+            ".stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:20px}"
+            ".stat-card{background:#2a2a2a;padding:20px;border-radius:10px;text-align:center}"
+            ".stat-value{font-size:2em;font-weight:bold;margin-bottom:5px}.stat-label{font-size:0.9em;opacity:0.8}"
+            ".speed{color:#FFD700}.rpm{color:#00FF00}.mpg{color:#FF8C00}.maf{color:#FF00FF}.battery{color:#00FFFF}.gear{color:#FFFF00}"
+            ".refresh-btn{background:#007acc;color:white;border:none;padding:10px 20px;border-radius:5px;cursor:pointer}"
+            "</style></head><body><div class='container'><div class='header'>"
+            "<h1>Tacoma Dashboard</h1>"
+            "<div><a href='/efficiency' style='color:#007acc;text-decoration:none;padding:8px 16px;border:1px solid #007acc;border-radius:5px'>Gear Efficiency</a></div>"
+            "<button class='refresh-btn' onclick='update()'>Refresh</button></div>"
+            "<div class='stats-grid'>"
+            "<div class='stat-card'><div class='stat-value speed' id='speed'>--</div><div class='stat-label'>Speed (mph)</div></div>"
+            "<div class='stat-card'><div class='stat-value rpm' id='rpm'>--</div><div class='stat-label'>RPM</div></div>"
+            "<div class='stat-card'><div class='stat-value mpg' id='mpg'>--</div><div class='stat-label'>MPG</div></div>"
+            "<div class='stat-card'><div class='stat-value maf' id='maf'>--</div><div class='stat-label'>MAF (g/s)</div></div>"
+            "<div class='stat-card'><div class='stat-value battery' id='battery'>--</div><div class='stat-label'>Battery (V)</div></div>"
+            "<div class='stat-card'><div class='stat-value gear' id='gear'>--</div><div class='stat-label'>Gear</div></div>"
+            "</div><div style='text-align:center;margin-top:20px'><p>Last: <span id='last'>--</span></p></div></div>"
+            "<script>function update(){fetch('/api/data').then(r=>r.json()).then(d=>{"
+            "document.getElementById('speed').textContent=d.speed.toFixed(1);"
+            "document.getElementById('rpm').textContent=Math.round(d.rpm);"
+            "document.getElementById('mpg').textContent=d.mpg.toFixed(1);"
+            "document.getElementById('maf').textContent=d.maf.toFixed(2);"
+            "document.getElementById('battery').textContent=d.battery.toFixed(1);"
+            "document.getElementById('gear').textContent=d.gear==0?'N/A':d.gear;"
+            "document.getElementById('last').textContent=new Date().toLocaleTimeString()})}"
+            "setInterval(update,2000);update()</script></body></html>");
+    });
+    
+    // API endpoint for current data
+    server.on("/api/data", HTTP_GET, [](AsyncWebServerRequest *request){
+        JsonDocument doc;
+        doc["speed"] = KPH_TO_MPH(currentSpeed);
+        doc["rpm"] = currentRPM;
+        doc["mpg"] = currentMPG;
+        doc["maf"] = currentMAF;
+        doc["battery"] = currentBatteryVoltage;
+        doc["gear"] = currentGear;
+        doc["timestamp"] = millis();
+        
+        String response;
+        serializeJson(doc, response);
+        request->send(200, "application/json", response);
+    });
+    
+    // API endpoint for gear efficiency data
+    server.on("/api/efficiency", HTTP_GET, [](AsyncWebServerRequest *request){
+        JsonDocument doc;
+        JsonArray gears = doc["gears"].to<JsonArray>();
+        
+        for (int gear = 1; gear <= 5; gear++) {
+            JsonObject gearObj = gears.add<JsonObject>();
+            gearObj["gear"] = gear;
+            gearObj["bestMPG"] = getBestMPGForGear(gear);
+            gearObj["bestSpeed"] = getBestSpeedForGear(gear);
+            
+            JsonArray speedRanges = gearObj["speedRanges"].to<JsonArray>();
+            for (int speedRange = 0; speedRange < 10; speedRange++) {
+                GearEfficiencyData* data = &gearEfficiency[gear][speedRange];
+                if (data->sampleCount > 0) {
+                    JsonObject rangeObj = speedRanges.add<JsonObject>();
+                    rangeObj["speedStart"] = speedRange * 10;
+                    rangeObj["speedEnd"] = (speedRange + 1) * 10 - 1;
+                    rangeObj["avgMPG"] = data->totalMPG / data->sampleCount;
+                    rangeObj["bestMPG"] = data->bestMPG;
+                    rangeObj["worstMPG"] = data->worstMPG;
+                    rangeObj["bestSpeed"] = data->bestSpeed;
+                    rangeObj["samples"] = data->sampleCount;
+                }
+            }
+        }
+        
+        String response;
+        serializeJson(doc, response);
+        request->send(200, "application/json", response);
+    });
+    
+    // Gear efficiency analysis page (compressed)
+    server.on("/efficiency", HTTP_GET, [](AsyncWebServerRequest *request){
+        request->send(200, "text/html", 
+            "<!DOCTYPE html><html><head><title>Gear Efficiency</title><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<style>body{font-family:Arial;margin:0;padding:20px;background:#1a1a1a;color:#fff}"
+            ".container{max-width:1400px;margin:0 auto}.header{text-align:center;margin-bottom:30px}"
+            ".nav{text-align:center;margin-bottom:20px}.nav a{color:#007acc;text-decoration:none;margin:0 15px;padding:8px 16px;border:1px solid #007acc;border-radius:5px}"
+            ".gear-section{background:#2a2a2a;margin:20px 0;padding:20px;border-radius:10px}"
+            ".gear-title{font-size:1.5em;color:#FFD700;margin-bottom:15px;text-align:center}"
+            ".gear-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:15px;margin-bottom:20px}"
+            ".summary-card{background:#3a3a3a;padding:15px;border-radius:8px;text-align:center}"
+            ".summary-value{font-size:1.3em;font-weight:bold;color:#00FF00}"
+            ".speed-table{width:100%;border-collapse:collapse;margin-top:10px}"
+            ".speed-table th,.speed-table td{padding:8px;text-align:center;border:1px solid #555}"
+            ".speed-table th{background:#555;color:#fff}.best-mpg{color:#00FF00;font-weight:bold}"
+            ".refresh-btn{background:#007acc;color:white;border:none;padding:10px 20px;border-radius:5px;cursor:pointer}"
+            "</style></head><body><div class='container'><div class='header'>"
+            "<h1>Gear Efficiency</h1><div class='nav'><a href='/'>Dashboard</a><button class='refresh-btn' onclick='load()'>Refresh</button></div></div>"
+            "<div id='data'>Loading...</div></div><script>"
+            "function load(){fetch('/api/efficiency').then(r=>r.json()).then(d=>{"
+            "let h='';"
+            "if(!d.gears.length)h='<p>No data yet. Drive to collect!</p>';"
+            "else d.gears.forEach(g=>{"
+            "h+='<div class=\"gear-section\"><div class=\"gear-title\">Gear '+g.gear+'</div><div class=\"gear-summary\">';"
+            "h+='<div class=\"summary-card\"><div class=\"summary-value\">'+(g.bestMPG>0?g.bestMPG.toFixed(1):'N/A')+'</div><div>Best MPG</div></div>';"
+            "h+='<div class=\"summary-card\"><div class=\"summary-value\">'+(g.bestSpeed>0?g.bestSpeed+' mph':'N/A')+'</div><div>Best Speed</div></div></div>';"
+            "if(g.speedRanges.length){"
+            "h+='<table class=\"speed-table\"><tr><th>Speed</th><th>Avg</th><th>Best</th><th>Worst</th><th>Samples</th></tr>';"
+            "g.speedRanges.forEach(r=>h+='<tr><td>'+r.speedStart+'-'+r.speedEnd+'mph</td><td>'+r.avgMPG.toFixed(1)+'</td><td class=\"best-mpg\">'+r.bestMPG.toFixed(1)+'</td><td>'+r.worstMPG.toFixed(1)+'</td><td>'+r.samples+'</td></tr>');"
+            "h+='</table>'}h+='</div>'});"
+            "document.getElementById('data').innerHTML=h}).catch(e=>document.getElementById('data').innerHTML='<p>Error: '+e.message+'</p>')}"
+            "load();setInterval(load,10000)</script></body></html>");
+    });
+    
+    // Start server
+    server.begin();
+    Serial.println("Web server started");
+}
+
+// Initialize gear efficiency data structures
+void initializeEfficiencyData() {
+    for (int gear = 0; gear < 6; gear++) {
+        for (int speedRange = 0; speedRange < 10; speedRange++) {
+            gearEfficiency[gear][speedRange].totalMPG = 0;
+            gearEfficiency[gear][speedRange].sampleCount = 0;
+            gearEfficiency[gear][speedRange].bestMPG = 0;
+            gearEfficiency[gear][speedRange].worstMPG = 999;
+            gearEfficiency[gear][speedRange].bestSpeed = 0;
+            gearEfficiency[gear][speedRange].worstSpeed = 0;
+        }
+    }
+    Serial.println("Gear efficiency data initialized");
+}
+
+// Update gear efficiency tracking
+void updateGearEfficiency() {
+    // Only update if we have valid data and it's been at least 2 seconds
+    if (millis() - lastEfficiencyUpdate < 2000 || currentMPG <= 0 || currentGear == 0 || currentSpeed < 5) {
+        return;
+    }
+    
+    float speedMph = KPH_TO_MPH(currentSpeed);
+    int speedRange = (int)(speedMph / 10); // 0-9 mph = 0, 10-19 mph = 1, etc.
+    
+    // Clamp speed range to valid indices
+    if (speedRange >= 10) speedRange = 9;
+    if (speedRange < 0) speedRange = 0;
+    
+    // Clamp gear to valid range
+    int gear = currentGear;
+    if (gear > 5) gear = 5;
+    if (gear < 1) return; // Skip neutral/unknown
+    
+    GearEfficiencyData* data = &gearEfficiency[gear][speedRange];
+    
+    // Update running average
+    data->totalMPG += currentMPG;
+    data->sampleCount++;
+    
+    // Update best/worst records
+    if (currentMPG > data->bestMPG) {
+        data->bestMPG = currentMPG;
+        data->bestSpeed = (int)speedMph;
+    }
+    
+    if (currentMPG < data->worstMPG) {
+        data->worstMPG = currentMPG;
+        data->worstSpeed = (int)speedMph;
+    }
+    
+    lastEfficiencyUpdate = millis();
+    
+    // Debug output occasionally
+    static unsigned long lastDebugOutput = 0;
+    if (millis() - lastDebugOutput > 10000) { // Every 10 seconds
+        float avgMPG = data->totalMPG / data->sampleCount;
+        Serial.printf("Gear %d @ %d-%dmph: Avg=%.1f MPG, Best=%.1f MPG @ %dmph, Samples=%d\n",
+                     gear, speedRange*10, (speedRange+1)*10-1, avgMPG, data->bestMPG, data->bestSpeed, data->sampleCount);
+        lastDebugOutput = millis();
+    }
+}
+
+// Get best MPG achieved for a specific gear across all speeds
+float getBestMPGForGear(int gear) {
+    if (gear < 1 || gear > 5) return 0;
+    
+    float bestMPG = 0;
+    for (int speedRange = 0; speedRange < 10; speedRange++) {
+        if (gearEfficiency[gear][speedRange].bestMPG > bestMPG) {
+            bestMPG = gearEfficiency[gear][speedRange].bestMPG;
+        }
+    }
+    return bestMPG;
+}
+
+// Get best speed for a specific gear (speed at which best MPG was achieved)
+int getBestSpeedForGear(int gear) {
+    if (gear < 1 || gear > 5) return 0;
+    
+    float bestMPG = 0;
+    int bestSpeed = 0;
+    for (int speedRange = 0; speedRange < 10; speedRange++) {
+        if (gearEfficiency[gear][speedRange].bestMPG > bestMPG) {
+            bestMPG = gearEfficiency[gear][speedRange].bestMPG;
+            bestSpeed = gearEfficiency[gear][speedRange].bestSpeed;
+        }
+    }
+    return bestSpeed;
+}
+
+// Save efficiency data to SD card
+void saveEfficiencyToSD() {
+    if (!sdCardReady) return;
+    
+    File efficiencyFile = SD.open("/data/efficiency.csv", FILE_WRITE);
+    if (efficiencyFile) {
+        // Write header if file is new
+        if (efficiencyFile.size() == 0) {
+            efficiencyFile.println("gear,speed_range_start,speed_range_end,avg_mpg,best_mpg,worst_mpg,best_speed,worst_speed,sample_count");
+        }
+        
+        // For ESP32 SD, we need to close and reopen to truncate
+        efficiencyFile.close();
+        SD.remove("/data/efficiency.csv");
+        efficiencyFile = SD.open("/data/efficiency.csv", FILE_WRITE);
+        efficiencyFile.println("gear,speed_range_start,speed_range_end,avg_mpg,best_mpg,worst_mpg,best_speed,worst_speed,sample_count");
+        
+        for (int gear = 1; gear <= 5; gear++) {
+            for (int speedRange = 0; speedRange < 10; speedRange++) {
+                GearEfficiencyData* data = &gearEfficiency[gear][speedRange];
+                if (data->sampleCount > 0) {
+                    float avgMPG = data->totalMPG / data->sampleCount;
+                    efficiencyFile.printf("%d,%d,%d,%.2f,%.2f,%.2f,%d,%d,%d\n",
+                                        gear, speedRange*10, (speedRange+1)*10-1,
+                                        avgMPG, data->bestMPG, data->worstMPG,
+                                        data->bestSpeed, data->worstSpeed, data->sampleCount);
+                }
+            }
+        }
+        
+        efficiencyFile.close();
+        Serial.println("Efficiency data saved to SD card");
+    } else {
+        Serial.println("Error saving efficiency data to SD card");
+    }
+}
+
+// Load efficiency data from SD card
+void loadEfficiencyFromSD() {
+    if (!sdCardReady) return;
+    
+    File efficiencyFile = SD.open("/data/efficiency.csv");
+    if (efficiencyFile) {
+        Serial.println("Loading efficiency data from SD card...");
+        
+        // Skip header line
+        efficiencyFile.readStringUntil('\n');
+        
+        while (efficiencyFile.available()) {
+            String line = efficiencyFile.readStringUntil('\n');
+            if (line.length() > 0) {
+                // Parse CSV line: gear,speed_range_start,speed_range_end,avg_mpg,best_mpg,worst_mpg,best_speed,worst_speed,sample_count
+                int gear, speedRangeStart, speedRangeEnd, bestSpeed, worstSpeed, sampleCount;
+                float avgMPG, bestMPG, worstMPG;
+                
+                if (sscanf(line.c_str(), "%d,%d,%d,%f,%f,%f,%d,%d,%d",
+                          &gear, &speedRangeStart, &speedRangeEnd, &avgMPG, &bestMPG, &worstMPG,
+                          &bestSpeed, &worstSpeed, &sampleCount) == 9) {
+                    
+                    int speedRange = speedRangeStart / 10;
+                    if (gear >= 1 && gear <= 5 && speedRange >= 0 && speedRange < 10) {
+                        GearEfficiencyData* data = &gearEfficiency[gear][speedRange];
+                        data->totalMPG = avgMPG * sampleCount; // Reconstruct total
+                        data->sampleCount = sampleCount;
+                        data->bestMPG = bestMPG;
+                        data->worstMPG = worstMPG;
+                        data->bestSpeed = bestSpeed;
+                        data->worstSpeed = worstSpeed;
+                    }
+                }
+            }
+        }
+        
+        efficiencyFile.close();
+        Serial.println("Efficiency data loaded from SD card");
+    } else {
+        Serial.println("No existing efficiency data found, starting fresh");
+    }
+}
+
 // Add this new function to display formatted data
 void displayFormattedData() {
     static unsigned long lastDisplay = 0;
@@ -476,6 +1009,8 @@ void displayTFTData() {
     static float lastSpeed = -1;
     static float lastMaf = -1;
     static float lastMpg = -1;
+    static float lastBatteryVoltage = -1;
+    static int lastGear = -1;
     static bool lastSimMode = false;
     static int lastDisplayMode = -1;
     
@@ -502,6 +1037,8 @@ void displayTFTData() {
         lastSpeed = -1;
         lastMaf = -1;
         lastMpg = -1;
+        lastBatteryVoltage = -1;
+        lastGear = -1;
         
         // If in simulation mode, add simulation indicator
         if (simulationMode) {
@@ -545,7 +1082,7 @@ void displayTFTData() {
     // Display data based on current display mode
     switch (displayMode) {
         case MODE_FULL: // Show all data
-            displayFullModeData(lastRpm, lastSpeed, lastMaf, lastMpg);
+            displayFullModeData(lastRpm, lastSpeed, lastMaf, lastMpg, lastBatteryVoltage, lastGear);
             break;
             
         case MODE_MPG: // MPG focus mode
@@ -562,14 +1099,17 @@ void displayTFTData() {
     lastSpeed = currentSpeed;
     lastMaf = currentMAF;
     lastMpg = currentMPG;
+    lastBatteryVoltage = currentBatteryVoltage;
+    lastGear = currentGear;
     
     lastTftUpdate = millis();
 }
 
 // Full data display mode
-void displayFullModeData(float lastRpm, float lastSpeed, float lastMaf, float lastMpg) {
+void displayFullModeData(float lastRpm, float lastSpeed, float lastMaf, float lastMpg, float lastBatteryVoltage, int lastGear) {
     // Only update if data has changed
-    if (lastRpm != currentRPM || lastSpeed != currentSpeed || lastMaf != currentMAF || lastMpg != currentMPG) {
+    if (lastRpm != currentRPM || lastSpeed != currentSpeed || lastMaf != currentMAF || 
+        lastMpg != currentMPG || lastBatteryVoltage != currentBatteryVoltage || lastGear != currentGear) {
         // Update RPM display
         tft.setTextColor(TFT_TEXT);
         tft.setTextSize(1);
@@ -618,21 +1158,74 @@ void displayFullModeData(float lastRpm, float lastSpeed, float lastMaf, float la
         tft.print(currentMAF, 1);
         tft.print(" g/s");
         
-        // Update MPG display
+        // Update MPG display (moved down to avoid overlap)
         tft.setTextColor(TFT_TEXT);
         tft.setTextSize(1);
-        tft.setCursor(20, 200);
+        tft.setCursor(20, 195);
         tft.print("Fuel Economy:");
         
         // Clear previous value area
-        tft.fillRect(20, 215, 200, 25, TFT_BACKGROUND);
+        tft.fillRect(20, 210, 200, 25, TFT_BACKGROUND);
         
         // Display new value
         tft.setTextColor(TFT_MPG);
         tft.setTextSize(2);
-        tft.setCursor(20, 215);
+        tft.setCursor(20, 210);
         tft.print(currentMPG, 1);
         tft.print(" MPG");
+        
+        // Update Battery Voltage display (moved down to make room)
+        tft.setTextColor(TFT_TEXT);
+        tft.setTextSize(1);
+        tft.setCursor(20, 240);
+        tft.print("Battery:");
+        
+        // Clear previous value area
+        tft.fillRect(20, 255, 100, 20, TFT_BACKGROUND);
+        
+        // Display new value with color coding
+        if (currentBatteryVoltage > 12.6) {
+            tft.setTextColor(TFT_GREEN); // Good voltage
+        } else if (currentBatteryVoltage > 12.0) {
+            tft.setTextColor(TFT_YELLOW); // Warning voltage
+        } else {
+            tft.setTextColor(TFT_RED); // Low voltage
+        }
+        tft.setTextSize(1);
+        tft.setCursor(20, 255);
+        tft.print(currentBatteryVoltage, 1);
+        tft.print("V");
+        
+        // Update Gear display (made larger and repositioned)
+        tft.setTextColor(TFT_TEXT);
+        tft.setTextSize(1);
+        tft.setCursor(130, 240);
+        tft.print("Gear:");
+        
+        // Clear previous value area (larger area for bigger text)
+        tft.fillRect(130, 250, 100, 30, TFT_BACKGROUND);
+        
+        // Display gear with larger, more visible text
+        tft.setTextColor(TFT_CYAN);
+        tft.setTextSize(2); // Increased from 1 to 2 for better visibility
+        tft.setCursor(130, 255);
+        if (currentGear == 0) {
+            tft.print("N/A");
+        } else {
+            if (currentGear == 1) {
+                tft.print(currentGear);
+                tft.print("st");
+            } else if (currentGear == 2) {
+                tft.print(currentGear);
+                tft.print("nd");
+            } else if (currentGear == 3) {
+                tft.print(currentGear);
+                tft.print("rd");
+            } else {
+                tft.print(currentGear);
+                tft.print("th");
+            }
+        }
     }
 }
 
@@ -1205,6 +1798,17 @@ void setup() {
   // Read initial potentiometer value to set correct display mode from start
   lastPotReading = analogRead(POT_PIN);
   displayMode = map(lastPotReading, 0, 4095, 0, NUM_DISPLAY_MODES);
+  
+  // Initialize SD card for data logging
+  initializeSDCard();
+  
+  // Initialize efficiency tracking
+  initializeEfficiencyData();
+  loadEfficiencyFromSD();
+  
+  // Initialize WiFi hotspot and web server
+  initializeWiFi();
+  setupWebServer();
 }
 
 void loop() {
@@ -1329,11 +1933,19 @@ void loop() {
         // In simulation mode, update the display regardless of connection status
         static unsigned long lastSimDisplayUpdate = 0;
         if (millis() - lastSimDisplayUpdate >= 500) {
-            // Calculate MPG
+            // Calculate MPG and estimate gear
             currentMPG = calculateMPG(currentMAF, currentSpeed);
+            currentGear = estimateGear(currentRPM, currentSpeed);
+            
+            // Simulate battery voltage (in simulation mode)
+            if (currentBatteryVoltage == 0) {
+                currentBatteryVoltage = 12.4 + (random(-5, 5) / 10.0); // Simulate 11.9V to 12.9V
+            }
             
             displayFormattedData();  // Update serial output
             displayTFTData();        // Update TFT display
+            logDataToSD();           // Log data to SD card
+            updateGearEfficiency();  // Update efficiency tracking
             lastSimDisplayUpdate = millis();
         }
     }
@@ -1387,13 +1999,31 @@ void loop() {
             }
         }
         
+        // Request battery voltage periodically
+        static unsigned long lastBatteryRequest = 0;
+        if (millis() - lastBatteryRequest > 5000) { // Every 5 seconds
+            requestBatteryVoltage();
+            lastBatteryRequest = millis();
+        }
+        
         // Update display with real OBD data
         if (millis() - lastDisplayUpdate >= 500) {
-            // Calculate MPG
+            // Calculate MPG and estimate gear
             currentMPG = calculateMPG(currentMAF, currentSpeed);
+            currentGear = estimateGear(currentRPM, currentSpeed);
             
             displayFormattedData();  // Update serial output
             displayTFTData();        // Update TFT display
+            logDataToSD();           // Log data to SD card
+            updateGearEfficiency();  // Update efficiency tracking
+            
+            // Save efficiency data to SD card every 5 minutes
+            static unsigned long lastEfficiencySave = 0;
+            if (millis() - lastEfficiencySave > 300000) { // 5 minutes
+                saveEfficiencyToSD();
+                lastEfficiencySave = millis();
+            }
+            
             lastDisplayUpdate = millis();
         }
     }
